@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import SafariServices
 
 /// 轻量 Hermes Webapp 壳。只加载 HTTPS 公网 Webapp，不再连接旧版 relay。
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -24,6 +25,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             target: self,
             action: #selector(openSettings)
         )
+        navigationItem.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "safari"), style: .plain, target: self, action: #selector(openSecureBrowser))
+        navigationItem.leftBarButtonItem?.accessibilityLabel = "系统浏览器登录"
         buildViews()
         loadConfiguredHome()
     }
@@ -38,13 +41,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        config.applicationNameForUserAgent = "HermesMobileWebApp/2.0"
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.websiteDataStore = .default()
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.customUserAgent = "HermesMobileWebApp/2.0"
+
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.allowsBackForwardNavigationGestures = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -96,18 +100,18 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         setupView.addSubview(save)
 
         NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: view.topAnchor),
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            progress.topAnchor.constraint(equalTo: view.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            progress.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             progress.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             progress.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             progress.heightAnchor.constraint(equalToConstant: 2),
-            setupView.topAnchor.constraint(equalTo: view.topAnchor),
+            setupView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             setupView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             setupView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            setupView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            setupView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             title.centerXAnchor.constraint(equalTo: setupView.centerXAnchor),
             title.centerYAnchor.constraint(equalTo: setupView.centerYAnchor, constant: -116),
             setupMessage.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 14),
@@ -133,7 +137,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private var configuredURL: URL? {
-        guard let raw = UserDefaults.standard.string(forKey: Self.urlDefaultsKey) else { return nil }
+        guard let raw = UserDefaults.standard.string(forKey: Self.urlDefaultsKey) ?? (Bundle.main.object(forInfoDictionaryKey: "HermesDefaultOrigin") as? String) else { return nil }
         return Self.validHTTPSURL(raw)
     }
 
@@ -144,6 +148,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
               components.scheme?.lowercased() == "https",
               let host = components.host,
               !host.isEmpty,
+              components.path.isEmpty || components.path == "/",
+              (1...65535).contains(components.port ?? 443),
               components.user == nil,
               components.password == nil,
               components.query == nil,
@@ -163,16 +169,20 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func loadHome(_ url: URL) {
+        webView.isHidden = false
+        navigationItem.title = url.host
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadRevalidatingCacheData
         webView.load(req)
     }
 
     @objc private func refreshPulled() {
-        webView.reload()
+        webView.scrollView.refreshControl?.endRefreshing()
+        loadConfiguredHome()
     }
 
     @objc private func openSettings() {
+        webView.stopLoading()
         urlField.text = configuredURL?.absoluteString
         showSetup(message: "修改后会保存新的 HTTPS Webapp 地址")
     }
@@ -195,21 +205,36 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func showError() {
+        urlField.text = configuredURL?.absoluteString
         showSetup(message: "无法连接到 Hermes Webapp\n请确认 VPS、HTTPS 和网络可用后重试")
+    }
+
+    @objc private func openSecureBrowser() {
+        guard let home = configuredURL else { openSettings(); return }
+        present(SFSafariViewController(url: home), animated: true)
+    }
+
+    private func matches(_ url: URL) -> Bool {
+        guard let home = configuredURL else { return false }
+        return url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
+            url.host?.lowercased() == home.host?.lowercased() && (url.port ?? 443) == (home.port ?? 443)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if setupView.isHidden { loadConfiguredHome() }
     }
 
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        webView.isHidden = false
-        setupView.isHidden = true
+        if let url = webView.url { navigationItem.title = url.host }
         webView.scrollView.refreshControl?.endRefreshing()
         progress.isHidden = true
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         webView.scrollView.refreshControl?.endRefreshing()
-        showError()
+        if (error as NSError).code != NSURLErrorCancelled { showError() }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -227,17 +252,24 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             decisionHandler(.cancel, preferences)
             return
         }
-        if url.path.hasPrefix("/api/file/") {
-            decisionHandler(.download, preferences)
+        let isBlob = url.scheme == "blob" && URL(string: String(url.absoluteString.dropFirst(5))).map { matches($0) } == true
+        if matches(url) || isBlob {
+            decisionHandler(navigationAction.shouldPerformDownload || isBlob ? .download : .allow, preferences)
             return
         }
-        if url.scheme?.lowercased() == "https" {
+        if url.scheme == "https", url.host == "portal.nousresearch.com", (url.port ?? 443) == 443, url.user == nil, url.password == nil {
             decisionHandler(.allow, preferences)
-        } else {
-            decisionHandler(.cancel, preferences)
-            if ["mailto", "tel"].contains(url.scheme?.lowercased() ?? "") {
-                UIApplication.shared.open(url)
-            }
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame == false && (url.scheme == "https" || url.absoluteString == "about:blank") {
+            decisionHandler(.allow, preferences)
+            return
+        }
+        decisionHandler(.cancel, preferences)
+        if url.scheme == "https" && navigationAction.navigationType == .linkActivated {
+            present(SFSafariViewController(url: url), animated: true)
+        } else if url.scheme == "https" && webView.url?.host == "portal.nousresearch.com" {
+            openSecureBrowser()
         }
     }
 
@@ -247,6 +279,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         guard navigationResponse.isForMainFrame else {
             decisionHandler(.allow)
             return
+        }
+        if let http = navigationResponse.response as? HTTPURLResponse {
+            if http.statusCode >= 500 { decisionHandler(.cancel); showError(); return }
+            if http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().contains("attachment") == true {
+                decisionHandler(.download); return
+            }
         }
         let mime = (navigationResponse.response.mimeType ?? "").lowercased()
         if mime.contains("html") || mime.contains("json") {
@@ -262,7 +300,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url, url.scheme?.lowercased() == "https" {
+        if let url = navigationAction.request.url, matches(url) || url.host == "portal.nousresearch.com" {
             webView.load(navigationAction.request)
         }
         return nil
@@ -283,11 +321,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                   suggestedFilename: String,
                   completionHandler: @escaping (URL?) -> Void) {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("HermesDownloads", isDirectory: true)
+        let dir = fm.temporaryDirectory.appendingPathComponent("HermesDownloads", isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let name = suggestedFilename.isEmpty ? "download" : suggestedFilename
+        let leaf = (suggestedFilename as NSString).lastPathComponent
+        let name = ["", ".", "..", "/"].contains(leaf) ? "download" : leaf
         let dest = dir.appendingPathComponent(name)
-        try? fm.removeItem(at: dest)
+        guard dest.standardizedFileURL.deletingLastPathComponent().path == dir.standardizedFileURL.path else { completionHandler(nil); return }
         downloadDestinations[ObjectIdentifier(download)] = dest
         completionHandler(dest)
     }
@@ -300,11 +339,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             pop.sourceView = view
             pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
         }
+        av.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         present(av, animated: true)
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        if let target = downloadDestinations.removeValue(forKey: ObjectIdentifier(download)) { try? FileManager.default.removeItem(at: target.deletingLastPathComponent()) }
         let alert = UIAlertController(title: "下载失败", message: error.localizedDescription, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "好", style: .default))
         present(alert, animated: true)
