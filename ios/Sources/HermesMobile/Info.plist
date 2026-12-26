@@ -20,6 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>验证本人后进入电脑上的 Hermes</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于 Hermes 语音输入和语音对话</string>
 	<key>NSCameraUsageDescription</key>

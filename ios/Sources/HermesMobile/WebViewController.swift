@@ -1,278 +1,132 @@
 import UIKit
 import WebKit
-import SafariServices
+import LocalAuthentication
 
-/// 轻量 Hermes Webapp 壳。只加载 HTTPS 公网 Webapp，不再连接旧版 relay。
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-
-    private static let urlDefaultsKey = "HermesWebAppURL"
-    private var webView: WKWebView!
-    private let progress = UIProgressView(progressViewStyle: .bar)
-    private let setupView = UIView()
-    private let setupMessage = UILabel()
-    private let urlField = UITextField()
+    private let webView: WKWebView = {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.applicationNameForUserAgent = "HermesMobileWebApp/2.1"
+        return WKWebView(frame: .zero, configuration:cfg)
+    }()
+    private let cover = UIView(), body = UILabel(), button = UIButton(type:.system), field = UITextField()
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
-    private var progressObservation: NSKeyValueObservation?
-
-    private let accent = UIColor(red: 0.03, green: 0.76, blue: 0.38, alpha: 1)
-
+    private let home = (Bundle.main.object(forInfoDictionaryKey:"HermesDefaultOrigin") as? String).flatMap { URL(string:$0) }
+    private lazy var access = home.map { DeviceAccess($0) }
+    private var busy = false, unlocked = false, started = false, pairing = false, loaded = false
+    private var background: Date?, renewed = Date.distantPast
+    private var timer: Timer?
+    private var generation = 0
+    private var context: LAContext?
+    private var loading = false
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.backgroundColor = .systemBackground
         navigationItem.title = "Hermes"
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            image: UIImage(systemName: "gearshape"),
-            style: .plain,
-            target: self,
-            action: #selector(openSettings)
-        )
-        navigationItem.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "safari"), style: .plain, target: self, action: #selector(openSecureBrowser))
-        navigationItem.leftBarButtonItem?.accessibilityLabel = "系统浏览器登录"
-        buildViews()
-        loadConfiguredHome()
-    }
-
-    override var preferredStatusBarStyle: UIStatusBarStyle { .default }
-
-    private func buildViews() {
-        let bg = UIColor { trait in
-            trait.userInterfaceStyle == .dark ? UIColor(white: 0.07, alpha: 1) : UIColor(white: 0.96, alpha: 1)
-        }
-        view.backgroundColor = bg
-
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.applicationNameForUserAgent = "HermesMobileWebApp/2.0"
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.websiteDataStore = .default()
-
-        webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.allowsBackForwardNavigationGestures = false
+        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName:"arrow.clockwise"), style:.plain,target:self,action:#selector(retry))
+        navigationItem.rightBarButtonItem?.accessibilityLabel = "重新连接"
+        webView.navigationDelegate = self; webView.uiDelegate = self
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.scrollView.refreshControl = UIRefreshControl()
-        webView.scrollView.refreshControl?.addTarget(self, action: #selector(refreshPulled), for: .valueChanged)
-        view.addSubview(webView)
-
-        progress.translatesAutoresizingMaskIntoConstraints = false
-        progress.progressTintColor = accent
-        view.addSubview(progress)
-
-        setupView.translatesAutoresizingMaskIntoConstraints = false
-        setupView.backgroundColor = bg
-        setupView.isHidden = true
-        view.addSubview(setupView)
-
-        let title = UILabel()
-        title.translatesAutoresizingMaskIntoConstraints = false
-        title.text = "连接 Hermes Webapp"
-        title.font = .systemFont(ofSize: 24, weight: .semibold)
-        title.textAlignment = .center
-        setupView.addSubview(title)
-
-        setupMessage.translatesAutoresizingMaskIntoConstraints = false
-        setupMessage.text = "输入 VPS 上的 HTTPS 地址，例如：\nhttps://hermes.example.com"
-        setupMessage.numberOfLines = 0
-        setupMessage.textAlignment = .center
-        setupMessage.textColor = .secondaryLabel
-        setupMessage.font = .systemFont(ofSize: 15)
-        setupView.addSubview(setupMessage)
-
-        urlField.translatesAutoresizingMaskIntoConstraints = false
-        urlField.borderStyle = .roundedRect
-        urlField.placeholder = "https://hermes.example.com"
-        urlField.keyboardType = .URL
-        urlField.autocapitalizationType = .none
-        urlField.autocorrectionType = .no
-        urlField.clearButtonMode = .whileEditing
-        setupView.addSubview(urlField)
-
-        let save = UIButton(type: .system)
-        save.translatesAutoresizingMaskIntoConstraints = false
-        save.setTitle("连接", for: .normal)
-        save.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
-        save.backgroundColor = accent
-        save.setTitleColor(.white, for: .normal)
-        save.layer.cornerRadius = 10
-        save.addTarget(self, action: #selector(saveURL), for: .touchUpInside)
-        setupView.addSubview(save)
-
-        NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
-            progress.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            progress.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            progress.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            progress.heightAnchor.constraint(equalToConstant: 2),
-            setupView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            setupView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            setupView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            setupView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
-            title.centerXAnchor.constraint(equalTo: setupView.centerXAnchor),
-            title.centerYAnchor.constraint(equalTo: setupView.centerYAnchor, constant: -116),
-            setupMessage.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 14),
-            setupMessage.leadingAnchor.constraint(greaterThanOrEqualTo: setupView.leadingAnchor, constant: 28),
-            setupMessage.trailingAnchor.constraint(lessThanOrEqualTo: setupView.trailingAnchor, constant: -28),
-            setupMessage.centerXAnchor.constraint(equalTo: setupView.centerXAnchor),
-            urlField.topAnchor.constraint(equalTo: setupMessage.bottomAnchor, constant: 24),
-            urlField.leadingAnchor.constraint(equalTo: setupView.leadingAnchor, constant: 28),
-            urlField.trailingAnchor.constraint(equalTo: setupView.trailingAnchor, constant: -28),
-            urlField.heightAnchor.constraint(equalToConstant: 46),
-            save.topAnchor.constraint(equalTo: urlField.bottomAnchor, constant: 14),
-            save.centerXAnchor.constraint(equalTo: setupView.centerXAnchor),
-            save.widthAnchor.constraint(equalToConstant: 140),
-            save.heightAnchor.constraint(equalToConstant: 46),
-        ])
-
-        progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
-            guard let self = self else { return }
-            let p = Float(wv.estimatedProgress)
-            self.progress.setProgress(p, animated: true)
-            self.progress.isHidden = p >= 1.0
+        cover.backgroundColor = .systemBackground
+        for v in [webView,cover] {
+            v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v)
+            let safe = view.safeAreaLayoutGuide
+            NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo:safe.leadingAnchor),v.trailingAnchor.constraint(equalTo:safe.trailingAnchor),v.topAnchor.constraint(equalTo:safe.topAnchor),v.bottomAnchor.constraint(equalTo:safe.bottomAnchor)])
+        }
+        let logo = UIImageView(image:UIImage(systemName:"lock.shield.fill",withConfiguration:UIImage.SymbolConfiguration(pointSize:42)))
+        logo.contentMode = .center; logo.tintColor = .systemTeal
+        let title = UILabel(); title.text = "我的电脑"; title.font = .preferredFont(forTextStyle:.title2); title.textAlignment = .center
+        body.textAlignment = .center; body.textColor = .secondaryLabel; body.numberOfLines = 0; body.font = .preferredFont(forTextStyle:.body)
+        field.keyboardType = .numberPad; field.isSecureTextEntry = true; field.placeholder = "12 位一次性配对码"; field.textAlignment = .center; field.borderStyle = .roundedRect
+        button.configuration = .filled(); button.addTarget(self,action:#selector(submit),for:.touchUpInside)
+        let stack = UIStackView(arrangedSubviews:[logo,title,body,field,button]); stack.axis = .vertical; stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false; cover.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo:cover.centerYAnchor,constant:-60),stack.leadingAnchor.constraint(equalTo:cover.leadingAnchor,constant:36), stack.trailingAnchor.constraint(equalTo:cover.trailingAnchor,constant:-36),field.heightAnchor.constraint(equalToConstant:46),button.heightAnchor.constraint(equalToConstant:48)])
+        NotificationCenter.default.addObserver(self,selector:#selector(pause),name:UIApplication.didEnterBackgroundNotification,object:nil)
+        NotificationCenter.default.addObserver(self,selector:#selector(resume),name:UIApplication.didBecomeActiveNotification,object:nil)
+        timer = Timer.scheduledTimer(withTimeInterval:60,repeats:true) { [weak self] _ in self?.renew() }
+        show("正在验证身份…",wait:true)
+    }
+    deinit { timer?.invalidate() }
+    override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); if !started { resume() } }
+    private func show(_ text:String, pair:Bool = false, wait:Bool = false) {
+        webView.isHidden = true; cover.isHidden = false; body.text = text; field.isHidden = !pair
+        button.isHidden = wait; button.setTitle(pair ? "配对并进入" : "重试", for:.normal)
+        pairing = pair
+    }
+    @objc private func pause() {
+        background = Date(); generation += 1; busy = false; context?.invalidate(); context = nil
+        field.text = nil; field.resignFirstResponder(); webView.isHidden = true; cover.isHidden = false
+        if !unlocked { show("已锁定") }
+    }
+    @objc private func resume() {
+        guard UIApplication.shared.applicationState == .active, !busy else { return }
+        if !started { started = true; unlock(); return }
+        guard let since = background else { return }; background = nil
+        if !unlocked || Date().timeIntervalSince(since) >= 30 { unlock() }
+        else if loaded && Date().timeIntervalSince(renewed) < 300 { reveal() }
+        else { connect() }
+    }
+    private func unlock() {
+        guard !busy else { return }; busy = true; unlocked = false; show("正在验证身份…",wait:true)
+        let ctx = LAContext(); context = ctx; let version = generation
+        ctx.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"进入电脑上的 Hermes") { [weak self] ok,_ in
+            DispatchQueue.main.async {
+                guard let self = self, version == self.generation else { return }
+                self.context = nil; self.busy = false; self.unlocked = ok
+                if ok { self.connect() } else { self.show("请用 Face ID 或手机密码解锁。") }
+            }
         }
     }
-
-    private var configuredURL: URL? {
-        guard let raw = UserDefaults.standard.string(forKey: Self.urlDefaultsKey) ?? (Bundle.main.object(forInfoDictionaryKey: "HermesDefaultOrigin") as? String) else { return nil }
-        return Self.validHTTPSURL(raw)
+    @objc private func retry() { guard !busy else { return }; loaded = false; if unlocked { connect() } else { unlock() } }
+    @objc private func submit() {
+        guard pairing && unlocked else { retry(); return }
+        let code = field.text ?? ""; field.text = nil; field.resignFirstResponder()
+        guard code.range(of:"^[0-9]{12}$",options:.regularExpression) != nil else { show("请输入电脑上显示的 12 位数字。",pair:true); return }
+        connect(code)
     }
-
-    private static func validHTTPSURL(_ raw: String) -> URL? {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !value.contains("://") { value = "https://" + value }
-        guard var components = URLComponents(string: value),
-              components.scheme?.lowercased() == "https",
-              let host = components.host,
-              !host.isEmpty,
-              components.path.isEmpty || components.path == "/",
-              (1...65535).contains(components.port ?? 443),
-              components.user == nil,
-              components.password == nil,
-              components.query == nil,
-              components.fragment == nil else { return nil }
-        components.scheme = "https"
-        if components.path.isEmpty { components.path = "/" }
-        return components.url
+    private func renew() {
+        if UIApplication.shared.applicationState == .active && unlocked && loaded && cover.isHidden && Date().timeIntervalSince(renewed) > 300 { connect(quiet:true) }
     }
-
-    private func loadConfiguredHome() {
-        guard let url = configuredURL else {
-            showSetup(message: "首次使用请输入 VPS 上的 HTTPS Webapp 地址")
-            return
-        }
-        setupView.isHidden = true
-        loadHome(url)
-    }
-
-    private func loadHome(_ url: URL) {
-        webView.isHidden = false
-        navigationItem.title = url.host
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadRevalidatingCacheData
-        webView.load(req)
-    }
-
-    @objc private func refreshPulled() {
-        webView.scrollView.refreshControl?.endRefreshing()
-        loadConfiguredHome()
-    }
-
-    @objc private func openSettings() {
-        webView.stopLoading()
-        urlField.text = configuredURL?.absoluteString
-        showSetup(message: "修改后会保存新的 HTTPS Webapp 地址")
-    }
-
-    @objc private func saveURL() {
-        guard let raw = urlField.text, let url = Self.validHTTPSURL(raw) else {
-            showSetup(message: "地址无效。必须是 HTTPS 地址，不能带账号、密码、查询参数或片段")
-            return
-        }
-        UserDefaults.standard.set(url.absoluteString, forKey: Self.urlDefaultsKey)
-        view.endEditing(true)
-        setupView.isHidden = true
-        loadHome(url)
-    }
-
-    private func showSetup(message: String) {
-        setupMessage.text = message
-        setupView.isHidden = false
-        webView.isHidden = true
-    }
-
-    private func showError() {
-        urlField.text = configuredURL?.absoluteString
-        showSetup(message: "无法连接到 Hermes Webapp\n请确认 VPS、HTTPS 和网络可用后重试")
-    }
-
-    @objc private func openSecureBrowser() {
-        guard let home = configuredURL else { openSettings(); return }
-        present(SFSafariViewController(url: home), animated: true)
-    }
-
-    private func matches(_ url: URL) -> Bool {
-        guard let home = configuredURL else { return false }
-        return url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
-            url.host?.lowercased() == home.host?.lowercased() && (url.port ?? 443) == (home.port ?? 443)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if setupView.isHidden { loadConfiguredHome() }
-    }
-
-    // MARK: - WKNavigationDelegate
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let url = webView.url { navigationItem.title = url.host }
-        webView.scrollView.refreshControl?.endRefreshing()
-        progress.isHidden = true
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        webView.scrollView.refreshControl?.endRefreshing()
-        if (error as NSError).code != NSURLErrorCancelled { showError() }
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        webView.scrollView.refreshControl?.endRefreshing()
-        let ns = error as NSError
-        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
-        showError()
-    }
-
-    func webView(_ webView: WKWebView,
-                 decidePolicyFor navigationAction: WKNavigationAction,
-                 preferences: WKWebpagePreferences,
-                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.cancel, preferences)
-            return
-        }
-        let isBlob = url.scheme == "blob" && URL(string: String(url.absoluteString.dropFirst(5))).map { matches($0) } == true
-        if matches(url) || isBlob {
-            decisionHandler(navigationAction.shouldPerformDownload || isBlob ? .download : .allow, preferences)
-            return
-        }
-        if url.scheme == "https", url.host == "portal.nousresearch.com", (url.port ?? 443) == 443, url.user == nil, url.password == nil {
-            decisionHandler(.allow, preferences)
-            return
-        }
-        if navigationAction.targetFrame?.isMainFrame == false && (url.scheme == "https" || url.absoluteString == "about:blank") {
-            decisionHandler(.allow, preferences)
-            return
-        }
-        decisionHandler(.cancel, preferences)
-        if url.scheme == "https" && navigationAction.navigationType == .linkActivated {
-            present(SFSafariViewController(url: url), animated: true)
-        } else if url.scheme == "https" && webView.url?.host == "portal.nousresearch.com" {
-            openSecureBrowser()
+    private func reveal() { if unlocked && background == nil { cover.isHidden = true; webView.isHidden = false } }
+    private func connect(_ code:String = "", quiet:Bool = false) {
+        guard !busy && unlocked else { return }
+        guard let url = home, url.scheme == "https", let client = access else { show("此版本缺少安全入口，请安装专用包。") ; return }
+        busy = true; let version = generation
+        if !quiet { show("正在连接电脑…",wait:true) }
+        Task { @MainActor in
+            defer { if version == generation { busy = false } }
+            do {
+                let cookie = try await client.authorize(code:code)
+                guard generation == version else { return }
+                await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+                guard generation == version else { return }
+                renewed = Date()
+                if !loaded { loading = true; webView.load(URLRequest(url:url)) } else { reveal() }
+            } catch {
+                guard generation == version else { return }
+                switch error {
+                case AccessError.pairing: loaded = false; show("在电脑上双击「配对手机」，输入显示的数字。",pair:true)
+                case AccessError.rejected: loaded = false; show("配对码错误、过期或请求过多。请在电脑上重新生成。",pair:true)
+                case AccessError.hardware, AccessError.storage: show("无法使用安全密钥。请检查手机锁屏密码和 App 钥匙串权限。")
+                default: if !quiet || Date().timeIntervalSince(renewed)>900 { showError() }
+                }
+            }
         }
     }
-
+    private func showError() { loaded = false; show("连接中断，请确认电脑已开机、网页访问已就绪。") }
+    private func matches(_ url: URL) -> Bool { url.scheme == "https" && url.host == home?.host && url.port == home?.port && url.user == nil && url.password == nil }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { loaded = false; if unlocked && background == nil { retry() } }
+    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) { loading = false; loaded = true; reveal() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if (error as NSError).code != NSURLErrorCancelled { showError() } }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if (error as NSError).code != NSURLErrorCancelled { showError() } }
+    func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction, decisionHandler:@escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = action.request.url else { decisionHandler(.cancel); return }
+        if url.scheme == "blob", let from = URL(string:String(url.absoluteString.dropFirst(5))), matches(from) { decisionHandler(.download); return }
+        guard matches(url) || (action.targetFrame?.isMainFrame == false && url.absoluteString == "about:blank") else { decisionHandler(.cancel); return }
+        decisionHandler(action.shouldPerformDownload ? .download : .allow)
+    }
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -281,7 +135,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             return
         }
         if let http = navigationResponse.response as? HTTPURLResponse {
-            if http.statusCode >= 500 { decisionHandler(.cancel); showError(); return }
+            if http.statusCode >= 400 { decisionHandler(.cancel); showError(); return }
             if http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().contains("attachment") == true {
                 decisionHandler(.download); return
             }
@@ -300,7 +154,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url, matches(url) || url.host == "portal.nousresearch.com" {
+        if let url = navigationAction.request.url, matches(url) {
             webView.load(navigationAction.request)
         }
         return nil
