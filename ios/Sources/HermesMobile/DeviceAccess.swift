@@ -57,17 +57,37 @@ final class DeviceAccess {
         default: throw AccessError.offline
         }
     }
-    func authorize(code: String) async throws -> HTTPCookie {
-        let key: Key
-        do { key = try loadKey() } catch let error as AccessError { throw error } catch { throw AccessError.hardware }
+    struct Challenge {
+        let nonce: String
+        let started: TimeInterval
+    }
+    // No key access, signature or authorization until owner authentication succeeds.
+    func challenge() async throws -> Challenge {
+        guard origin.scheme == "https" else { throw AccessError.offline }
+        let start = ProcessInfo.processInfo.systemUptime
         let (data,_) = try await post("_device/challenge", [:])
         guard let nonce = try JSONDecoder().decode([String:String].self,from:data)["nonce"], nonce.count == 43 else { throw AccessError.offline }
+        return Challenge(nonce:nonce, started:start)
+    }
+    func authorize(code: String, prepared: Challenge?) async throws -> HTTPCookie {
+        let key: Key
+        do { key = try loadKey() } catch let error as AccessError { throw error } catch { throw AccessError.hardware }
+        let nonce: String
+        if let prepared = prepared, ProcessInfo.processInfo.systemUptime - prepared.started < 18 {
+            nonce = prepared.nonce
+        } else { nonce = try await challenge().nonce }
+        try Task.checkCancellation()
         let proof = Data("HM21\n\(origin.absoluteString)\n\(nonce)\n\(code)".utf8)
         let sig = try key.signature(for: proof).derRepresentation.base64EncodedString()
         let (_,http) = try await post("_device/open", ["nonce":nonce, "code":code, "key":key.publicKey.x963Representation.base64EncodedString(), "signature":sig])
-        guard let field = http.value(forHTTPHeaderField:"Set-Cookie"),
-              let cookie = HTTPCookie.cookies(withResponseHeaderFields:["Set-Cookie":field], for:origin).first,
-              cookie.name == "__Host-HM21", cookie.isSecure, cookie.isHTTPOnly, cookie.path == "/", cookie.domain == origin.host else { throw AccessError.expired }
+        guard let header = http.value(forHTTPHeaderField:"Set-Cookie") else { throw AccessError.expired }
+        // Keep the original security attributes but never persist a bearer grant on disk.
+        let field = header.components(separatedBy:";").filter {
+            let part = $0.trimmingCharacters(in:.whitespaces).lowercased()
+            return !part.hasPrefix("max-age=") && !part.hasPrefix("expires=")
+        }.joined(separator:";")
+        guard let cookie = HTTPCookie.cookies(withResponseHeaderFields:["Set-Cookie":field], for:origin).first,
+              cookie.name == "__Host-HM21", cookie.isSessionOnly, cookie.isSecure, cookie.isHTTPOnly, cookie.path == "/", cookie.domain == origin.host else { throw AccessError.expired }
         return cookie
     }
 }

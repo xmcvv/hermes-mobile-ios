@@ -5,9 +5,13 @@ import LocalAuthentication
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private let webView: WKWebView = {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
+        cfg.websiteDataStore = .default()
+        if let file = Bundle.main.url(forResource:"Mobile", withExtension:"js"),
+           let source = try? String(contentsOf:file, encoding:.utf8) {
+            cfg.userContentController.addUserScript(WKUserScript(source:source, injectionTime:.atDocumentStart, forMainFrameOnly:true))
+        }
         cfg.allowsInlineMediaPlayback = true
-        cfg.applicationNameForUserAgent = "HermesMobileWebApp/2.1"
+        cfg.applicationNameForUserAgent = "HermesMobileWebApp/2.2"
         return WKWebView(frame: .zero, configuration:cfg)
     }()
     private let cover = UIView(), body = UILabel(), button = UIButton(type:.system), field = UITextField()
@@ -19,6 +23,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var timer: Timer?
     private var generation = 0
     private var context: LAContext?
+    private var cleanup: Task<Void,Never>?
+    private var preflight: Task<DeviceAccess.Challenge?,Never>?
     private var loading = false
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -28,11 +34,17 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         navigationItem.rightBarButtonItem?.accessibilityLabel = "重新连接"
         webView.navigationDelegate = self; webView.uiDelegate = self
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.keyboardDismissMode = .interactive
+        let store = webView.configuration.websiteDataStore
+        cleanup = Task { @MainActor in
+            let transient = WKWebsiteDataStore.allWebsiteDataTypes().subtracting([WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache])
+            await store.removeData(ofTypes:transient, modifiedSince:Date.distantPast)
+        }
         cover.backgroundColor = .systemBackground
         for v in [webView,cover] {
             v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v)
             let safe = view.safeAreaLayoutGuide
-            NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo:safe.leadingAnchor),v.trailingAnchor.constraint(equalTo:safe.trailingAnchor),v.topAnchor.constraint(equalTo:safe.topAnchor),v.bottomAnchor.constraint(equalTo:safe.bottomAnchor)])
+            NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo:safe.leadingAnchor),v.trailingAnchor.constraint(equalTo:safe.trailingAnchor),v.topAnchor.constraint(equalTo:safe.topAnchor),v.bottomAnchor.constraint(equalTo: v === webView ? view.keyboardLayoutGuide.topAnchor : safe.bottomAnchor)])
         }
         let logo = UIImageView(image:UIImage(systemName:"lock.shield.fill",withConfiguration:UIImage.SymbolConfiguration(pointSize:42)))
         logo.contentMode = .center; logo.tintColor = .systemTeal
@@ -41,28 +53,48 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         field.keyboardType = .numberPad; field.isSecureTextEntry = true; field.placeholder = "12 位一次性配对码"; field.textAlignment = .center; field.borderStyle = .roundedRect
         button.configuration = .filled(); button.addTarget(self,action:#selector(submit),for:.touchUpInside)
         let stack = UIStackView(arrangedSubviews:[logo,title,body,field,button]); stack.axis = .vertical; stack.spacing = 16
-        stack.translatesAutoresizingMaskIntoConstraints = false; cover.addSubview(stack)
-        NSLayoutConstraint.activate([stack.centerYAnchor.constraint(equalTo:cover.centerYAnchor,constant:-60),stack.leadingAnchor.constraint(equalTo:cover.leadingAnchor,constant:36), stack.trailingAnchor.constraint(equalTo:cover.trailingAnchor,constant:-36),field.heightAnchor.constraint(equalToConstant:46),button.heightAnchor.constraint(equalToConstant:48)])
+        let scroll = UIScrollView(); scroll.keyboardDismissMode = .interactive
+        scroll.translatesAutoresizingMaskIntoConstraints = false; cover.addSubview(scroll)
+        stack.translatesAutoresizingMaskIntoConstraints = false; scroll.addSubview(stack)
+        let frame = scroll.frameLayoutGuide, content = scroll.contentLayoutGuide
+        let minHeight = content.heightAnchor.constraint(greaterThanOrEqualTo:frame.heightAnchor)
+        let fit = content.heightAnchor.constraint(equalTo:frame.heightAnchor); fit.priority = .defaultLow
+        let fieldHeight = field.heightAnchor.constraint(equalToConstant:46); fieldHeight.priority = .defaultHigh
+        let buttonHeight = button.heightAnchor.constraint(equalToConstant:48); buttonHeight.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo:cover.topAnchor), scroll.leadingAnchor.constraint(equalTo:cover.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo:cover.trailingAnchor), scroll.bottomAnchor.constraint(equalTo:view.keyboardLayoutGuide.topAnchor),
+            content.widthAnchor.constraint(equalTo:frame.widthAnchor), minHeight, fit,
+            stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:24), stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-24),
+            stack.topAnchor.constraint(greaterThanOrEqualTo:content.topAnchor,constant:12), stack.bottomAnchor.constraint(lessThanOrEqualTo:content.bottomAnchor,constant:-12),
+            stack.centerYAnchor.constraint(equalTo:content.centerYAnchor), fieldHeight, buttonHeight])
+        NotificationCenter.default.addObserver(self, selector:#selector(keyboard(_:)), name:UIResponder.keyboardWillShowNotification, object:nil)
+        NotificationCenter.default.addObserver(self, selector:#selector(keyboard(_:)), name:UIResponder.keyboardWillHideNotification, object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(pause),name:UIApplication.didEnterBackgroundNotification,object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(resume),name:UIApplication.didBecomeActiveNotification,object:nil)
         timer = Timer.scheduledTimer(withTimeInterval:60,repeats:true) { [weak self] _ in self?.renew() }
         show("正在验证身份…",wait:true)
     }
-    deinit { timer?.invalidate() }
+    @objc private func keyboard(_ note:Notification) {
+        let typing = note.name == UIResponder.keyboardWillShowNotification && cover.isHidden
+        navigationController?.setNavigationBarHidden(typing, animated:false)
+    }
+    deinit { timer?.invalidate(); preflight?.cancel() }
     override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); if !started { resume() } }
     private func show(_ text:String, pair:Bool = false, wait:Bool = false) {
+        navigationController?.setNavigationBarHidden(false,animated:false)
         webView.isHidden = true; cover.isHidden = false; body.text = text; field.isHidden = !pair
         button.isHidden = wait; button.setTitle(pair ? "配对并进入" : "重试", for:.normal)
         pairing = pair
     }
     @objc private func pause() {
         background = Date(); generation += 1; busy = false; context?.invalidate(); context = nil
-        field.text = nil; field.resignFirstResponder(); webView.isHidden = true; cover.isHidden = false
-        if !unlocked { show("已锁定") }
+        preflight?.cancel(); preflight = nil
+        field.text = nil; view.endEditing(true); show("已锁定",wait:true)
     }
     @objc private func resume() {
         guard UIApplication.shared.applicationState == .active, !busy else { return }
-        if !started { started = true; unlock(); return }
+        if !started { started = true; background = nil; unlock(); return }
         guard let since = background else { return }; background = nil
         if !unlocked || Date().timeIntervalSince(since) >= 30 { unlock() }
         else if loaded && Date().timeIntervalSince(renewed) < 300 { reveal() }
@@ -70,12 +102,13 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
     private func unlock() {
         guard !busy else { return }; busy = true; unlocked = false; show("正在验证身份…",wait:true)
+        if let client = access { preflight = Task { try? await client.challenge() } }
         let ctx = LAContext(); context = ctx; let version = generation
         ctx.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"进入电脑上的 Hermes") { [weak self] ok,_ in
             DispatchQueue.main.async {
                 guard let self = self, version == self.generation else { return }
                 self.context = nil; self.busy = false; self.unlocked = ok
-                if ok { self.connect() } else { self.show("请用 Face ID 或手机密码解锁。") }
+                if ok { self.connect() } else { self.preflight?.cancel(); self.preflight = nil; self.show("请用 Face ID 或手机密码解锁。") }
             }
         }
     }
@@ -94,11 +127,15 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         guard !busy && unlocked else { return }
         guard let url = home, url.scheme == "https", let client = access else { show("此版本缺少安全入口，请安装专用包。") ; return }
         busy = true; let version = generation
+        let pending = preflight; preflight = nil
         if !quiet { show("正在连接电脑…",wait:true) }
         Task { @MainActor in
             defer { if version == generation { busy = false } }
             do {
-                let cookie = try await client.authorize(code:code)
+                let nonce = await pending?.value
+                guard generation == version && unlocked else { return }
+                let cookie = try await client.authorize(code:code, prepared:nonce)
+                await cleanup?.value; cleanup = nil
                 guard generation == version else { return }
                 await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
                 guard generation == version else { return }

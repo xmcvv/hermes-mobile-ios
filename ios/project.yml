@@ -15,11 +15,13 @@ targets:
       - path: Sources/HermesMobile
         excludes:
           - Info.plist
+      - path: Mobile.js
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xmcv.hermesmobile
         PRODUCT_NAME: HermesMobile
-        MARKETING_VERSION: "2.1.0"
+        MARKETING_VERSION: "2.2.0"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Sources/HermesMobile/Info.plist
