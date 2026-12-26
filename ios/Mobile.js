@@ -9,7 +9,7 @@
         font-size: 16px !important;
       }
       [data-slot=composer-rich-input] {
-        max-height: clamp(48px, 23vh, 150px) !important;
+        line-height: 24px !important; max-height: 152px !important;
         overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain;
       }
       footer[data-slot=statusbar] {
@@ -29,11 +29,38 @@
         max-width: calc(100vw - 12px) !important; overflow-wrap: anywhere;
       }
     }
+    @media (max-height: 600px) and (max-width: 768px) {
+      [data-slot=composer-rich-input] { max-height: 104px !important; }
+    }
     @media (max-height: 410px) and (max-width: 768px) {
-      [data-slot=composer-rich-input] { max-height: clamp(36px, 17vh, 68px) !important; }
+      [data-slot=composer-rich-input] { max-height: 56px !important; }
       footer[data-slot=statusbar] { height: 24px !important; }
     }
   `;
+  // Resizing can leave the insertion point below the new scrollport. Only move the
+  // focused editor, never the thread, and leave normal selection/IME input alone.
+  let frame;
+  const keepCaret = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const el = document.activeElement;
+      const sel = window.getSelection();
+      if (!el?.matches('[data-slot=composer-rich-input]') || !sel?.rangeCount ||
+          !sel.isCollapsed || !el.contains(sel.focusNode)) return;
+      const range = sel.getRangeAt(0).cloneRange();
+      let rect = range.getBoundingClientRect();
+      if (!rect.height && range.startContainer.nodeType === 3 && range.startOffset) {
+        range.setStart(range.startContainer, range.startOffset - 1);
+        rect = range.getBoundingClientRect();
+      }
+      if (!rect.height) return;
+      const box = el.getBoundingClientRect();
+      if (rect.bottom > box.bottom - 4) el.scrollTop += Math.ceil(rect.bottom - box.bottom + 6);
+      else if (rect.top < box.top + 4) el.scrollTop -= Math.ceil(box.top - rect.top + 6);
+    });
+  };
+  window.addEventListener('resize', keepCaret, {passive:true});
+  window.visualViewport?.addEventListener('resize', keepCaret, {passive:true});
   if (document.documentElement) document.documentElement.appendChild(style);
   else document.addEventListener('DOMContentLoaded', () => document.head.appendChild(style), {once:true});
 })();
